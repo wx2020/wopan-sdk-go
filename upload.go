@@ -292,6 +292,12 @@ func (w *WoClient) Upload2C(spaceType string, file Upload2CFile, targetDirId str
 				lastErr = err
 			} else if res.IsError() {
 				lastErr = fmt.Errorf("failed to upload2C with http status: %d, body: %s", res.StatusCode(), res.String())
+				// Match the reference client's permanentErrors: these
+				// statuses will not heal by retrying.
+				switch res.StatusCode() {
+				case 404, 415, 500, 501:
+					return "", fmt.Errorf("partIndex: %d, %w", partIndex, lastErr)
+				}
 			} else {
 				lastErr = fmt.Errorf("failed to upload2C with code: %s, msg: %s", resp.Code, resp.Msg)
 			}
