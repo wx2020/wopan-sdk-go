@@ -30,10 +30,11 @@ func TestLiveUploadResume(t *testing.T) {
 		dirID = "0"
 	}
 
+	// floor semantics (flow.js/flow style): totalPart = floor(size/8MB),
+	// last part absorbs the tail. 17MiB → 2 parts: 8MiB + 9MiB.
 	const partSize = int64(8 * 1024 * 1024)
-	const tail = 8100
 	part1 := bytes.Repeat([]byte{0xAB}, int(partSize))
-	part2 := bytes.Repeat([]byte("PROBE-TAIL-"), 736) // ~8096B
+	part2 := bytes.Repeat([]byte("PROBE-TAIL-"), 1024*858) // ~8.8MiB
 	payload := append(append([]byte{}, part1...), part2...)
 	size := int64(len(payload))
 	name := fmt.Sprintf("wopan-go-probe-%d.mp4", time.Now().UnixMilli())
