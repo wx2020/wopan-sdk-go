@@ -68,13 +68,14 @@ func TestLiveUploadResume(t *testing.T) {
 		t.Fatal("phase 1 must fail with the simulated interruption")
 	}
 	t.Logf("phase1 err = %v", err)
-	if !state.Done[1] {
-		t.Fatalf("state must record part 1 as done, Done=%v", state.Done)
+	uid, _ := state.Identity()
+	if !state.IsDone(1) {
+		t.Fatal("state must record part 1 as done")
 	}
-	if state.UniqueID == "" {
+	if uid == "" {
 		t.Fatal("state must carry the uniqueId for resume")
 	}
-	t.Logf("phase1 state: uniqueId=%s done=%v", state.UniqueID, state.Done)
+	t.Logf("phase1 state: uniqueId=%s done1=%v", uid, state.IsDone(1))
 
 	// ---- Phase 2: resume with a healthy reader --------------------------
 	// part 1 must be skipped (no re-read at offset 0), part 2 uploaded,

@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/big"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -28,33 +29,104 @@ type Upload2CState struct {
 	// across retries of the same file: the server assembles the file from
 	// chunks sharing a uniqueId, and re-sending received partIndex values
 	// with the same uniqueId is idempotent (verified 2026-12-16).
-	UniqueID string
-	// BatchNo goes into the encrypted fileInfo; keep it stable per task.
-	BatchNo string
-	// Done records confirmed partIndex values (1-based).
-	Done map[int64]bool
-	// FileSize guards against resuming into a different file that happens
-	// to share the state key.
-	FileSize int64
-	// UpdatedAt is refreshed after every confirmed chunk.
-	UpdatedAt time.Time
+	//
+	// All fields are private and guarded by mu: the caller may keep the
+	// state across goroutines (task retries racing an in-flight upload),
+	// and a bare map here caused fatal concurrent-map-write crashes.
+	mu        sync.Mutex
+	uniqueID  string
+	batchNo   string
+	done      map[int64]bool
+	fileSize  int64
+	updatedAt time.Time
 }
 
 // Reusable reports whether the state can still be used to resume an
-// upload of a file with the given size.
+// upload of a file with the given size. Safe on a nil receiver.
 func (s *Upload2CState) Reusable(fileSize int64) bool {
-	return s != nil && s.UniqueID != "" && s.FileSize == fileSize &&
-		s.BatchNo != "" && s.Done != nil &&
-		time.Since(s.UpdatedAt) < DefaultResumeTTL
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.uniqueID != "" && s.fileSize == fileSize &&
+		s.batchNo != "" && s.done != nil &&
+		time.Since(s.updatedAt) < DefaultResumeTTL
 }
 
 // Reset clears the state so the next call starts a fresh server task.
+// Safe on a nil receiver.
 func (s *Upload2CState) Reset() {
-	s.UniqueID = ""
-	s.BatchNo = ""
-	s.Done = nil
-	s.FileSize = 0
-	s.UpdatedAt = time.Time{}
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.uniqueID = ""
+	s.batchNo = ""
+	s.done = nil
+	s.fileSize = 0
+	s.updatedAt = time.Time{}
+}
+
+// Init seeds the state for a fresh task. Safe on a nil receiver.
+func (s *Upload2CState) Init(uniqueID, batchNo string, fileSize int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.uniqueID = uniqueID
+	s.batchNo = batchNo
+	s.done = map[int64]bool{}
+	s.fileSize = fileSize
+	s.updatedAt = time.Now()
+}
+
+// Identity returns the task identifiers to use for this upload.
+// Safe on a nil receiver (returns empty strings).
+func (s *Upload2CState) Identity() (uniqueID, batchNo string) {
+	if s == nil {
+		return "", ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.uniqueID, s.batchNo
+}
+
+// MarkDone records a confirmed partIndex. Safe on a nil receiver.
+func (s *Upload2CState) MarkDone(part int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done == nil {
+		s.done = map[int64]bool{}
+	}
+	s.done[part] = true
+	s.updatedAt = time.Now()
+}
+
+// IsDone reports whether a partIndex was already confirmed.
+// Safe on a nil receiver.
+func (s *Upload2CState) IsDone(part int64) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.done[part]
+}
+
+// Touch refreshes the state's last-activity timestamp. Safe on a nil receiver.
+func (s *Upload2CState) Touch() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.updatedAt = time.Now()
 }
 
 type Upload2COption struct {
@@ -147,25 +219,15 @@ func (w *WoClient) Upload2C(spaceType string, file Upload2CFile, targetDirId str
 	}
 	totalPart := CalcTotalPart(file.Size, DefaultPartSize)
 
-	// Resolve task identity (uniqueId/batchNo) from caller state when
-	// resuming; otherwise generate fresh ones and publish them back so
-	// the caller can persist the state for later retries.
+	// Resolve task identity (uniqueId/batchNo). The state owns all book
+	// keeping behind a mutex: two goroutines must never share a bare map.
 	var uniqueID, batchNo string
-	done := map[int64]bool{}
 	if opt.State.Reusable(file.Size) {
-		uniqueID = opt.State.UniqueID
-		batchNo = opt.State.BatchNo
-		done = opt.State.Done
+		uniqueID, batchNo = opt.State.Identity()
 	} else {
 		uniqueID = NewUniqueID()
 		batchNo = time.Now().Format("20060102150405")
-		if opt.State != nil {
-			opt.State.UniqueID = uniqueID
-			opt.State.BatchNo = batchNo
-			opt.State.Done = done
-			opt.State.FileSize = file.Size
-			opt.State.UpdatedAt = time.Now()
-		}
+		opt.State.Init(uniqueID, batchNo, file.Size)
 	}
 
 	maxRetries := opt.MaxChunkRetries
@@ -198,7 +260,7 @@ func (w *WoClient) Upload2C(spaceType string, file Upload2CFile, targetDirId str
 			partSize = file.Size - offset
 		}
 
-		if done[partIndex] {
+		if opt.State.IsDone(partIndex) {
 			// Already confirmed on the server. Skip it: with ranged
 			// reads just jump ahead; with the sequential reader discard
 			// the bytes so the stream stays aligned for the next part.
@@ -325,10 +387,7 @@ func (w *WoClient) Upload2C(spaceType string, file Upload2CFile, targetDirId str
 		if resp.Data.Fid != "" {
 			fid = resp.Data.Fid
 		}
-		done[partIndex] = true
-		if opt.State != nil {
-			opt.State.UpdatedAt = time.Now()
-		}
+		opt.State.MarkDone(partIndex)
 		offset += partSize
 		finishedSize += partSize
 		if opt.OnProgress != nil {
